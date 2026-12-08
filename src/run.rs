@@ -2,11 +2,18 @@
 //! It handles parsing command line arguments and starting n2.
 
 use crate::{
-    load, progress::{DumbConsoleProgress, FancyConsoleProgress, FrontendProtoProgress, Progress}, terminal, tools, trace, work
+    load,
+    progress::{DumbConsoleProgress, FancyConsoleProgress, FrontendProtoProgress, Progress},
+    terminal, tools, trace, weights, work,
 };
 use anyhow::anyhow;
+use argh::FromArgs;
 use log::debug;
-use std::{convert::TryInto, path::Path, time::Instant};
+use std::{
+    convert::TryInto,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 fn build(
     options: work::Options,
@@ -14,11 +21,15 @@ fn build(
     targets: Vec<String>,
     verbose: bool,
     frontend_file_path: Option<String>,
+    build_start: Instant,
 ) -> anyhow::Result<Option<usize>> {
     let mut frontend_file;
     let (mut dumb_console, mut fancy_console, mut frontend_file_progess);
     let progress: &mut dyn Progress = if let Some(file) = frontend_file_path {
-        frontend_file = std::fs::OpenOptions::new().write(true).open(file)?;
+        frontend_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(file)?;
         frontend_file_progess = FrontendProtoProgress::new(&mut frontend_file)?;
         &mut frontend_file_progess
     } else if terminal::use_fancy() {
@@ -31,7 +42,9 @@ fn build(
 
     progress.build_started(options.parallelism.try_into().unwrap());
 
+    let load_start = Instant::now();
     let mut state = trace::scope("load::read", || load::read(&build_filename))?;
+    let load_elapsed = load_start.elapsed();
     let mut work = work::Work::new(
         state.graph,
         state.hashes,
@@ -39,6 +52,8 @@ fn build(
         &options,
         progress,
         state.pools,
+        state.builddir,
+        build_start,
     );
 
     let mut tasks_finished = 0;
@@ -66,6 +81,8 @@ fn build(
                     &options,
                     progress,
                     state.pools,
+                    state.builddir,
+                    build_start,
                 );
                 build_file_target = work.lookup(&build_filename);
             }
@@ -93,7 +110,19 @@ fn build(
         work.want_every_file(build_file_target)?;
     }
 
+    let exec_start = Instant::now();
     let tasks = trace::scope("work.run", || work.run())?;
+    let exec_elapsed = exec_start.elapsed();
+
+    if options.print_stats {
+        let total = tasks.map(|n| n + tasks_finished).unwrap_or(tasks_finished);
+        work.progress.log(&format!(
+            "stats: load={:.3}s exec={:.3}s tasks={}",
+            load_elapsed.as_secs_f64(),
+            exec_elapsed.as_secs_f64(),
+            total
+        ));
+    }
 
     // Important! Deallocating all the builds and files stored in the work
     // object actually takes a considerable amount of time (>1 second on an
@@ -126,20 +155,36 @@ struct Args {
     chdir: Option<String>,
 
     /// input build file [default=build.ninja]
-    #[argh(option, short = 'f', default = "(\"build.ninja\".into())")]
+    #[argh(option, short = 'f', default = "\"build.ninja\".into()")]
     build_file: String,
 
-    /// debugging tools
+    /// debugging tools (may be repeated; use -d list)
     #[argh(option, short = 'd')]
-    debug: Option<String>,
+    debug: Vec<String>,
+
+    /// warning flags (may be repeated; use -w list)
+    #[argh(option, short = 'w')]
+    warnings: Vec<String>,
+
+    /// extra build options (may be repeated; e.g. usesweightlist=FILE)
+    #[argh(option, short = 'o')]
+    build_options: Vec<String>,
 
     /// subcommands
     #[argh(option, short = 't')]
     tool: Option<String>,
 
     /// parallelism [default uses system thread count]
-    #[argh(option, short = 'j')] // tododefault_parallelism()")]
+    #[argh(option, short = 'j')]
     parallelism: Option<usize>,
+
+    /// path to a file polled dynamically for admission parallelism (1..-j)
+    #[argh(option, long = "parallelism-file")]
+    parallelism_file: Option<String>,
+
+    /// do not start new jobs if the 1-minute load average is at least N
+    #[argh(option, short = 'l', long = "load-average")]
+    load_average: Option<f64>,
 
     /// write serialized build output to FILE
     #[argh(option, long = "frontend-file")]
@@ -167,22 +212,96 @@ struct Args {
     targets: Vec<String>,
 }
 
-fn run_impl() -> anyhow::Result<u8> {
+/// Normalizes Ninja-style CLI arguments (such as attached short options `-j4`,
+/// `-k0`, `-l12.5`, `-fbuild.ninja` and `--frontend_file`) before handing them
+/// to `argh`.
+fn normalize_cli_args(raw: &[String]) -> Vec<String> {
+    let mut normalized = Vec::with_capacity(raw.len());
+    let mut after_double_dash = false;
+    for arg in raw {
+        if after_double_dash {
+            normalized.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            normalized.push(arg.clone());
+            continue;
+        }
+        if arg == "--frontend_file" {
+            normalized.push("--frontend-file".to_owned());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--frontend_file=") {
+            normalized.push("--frontend-file".to_owned());
+            normalized.push(val.to_owned());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--parallelism_file=") {
+            normalized.push("--parallelism-file".to_owned());
+            normalized.push(val.to_owned());
+            continue;
+        }
+        if arg == "--parallelism_file" {
+            normalized.push("--parallelism-file".to_owned());
+            continue;
+        }
+        // Split attached short option values like `-j4`, `-k0`, `-l999999`, `-dexplain`.
+        let bytes = arg.as_bytes();
+        if bytes.len() > 2 && bytes[0] == b'-' && bytes[1] != b'-' {
+            match bytes[1] as char {
+                'C' | 'f' | 'd' | 'w' | 'o' | 't' | 'j' | 'l' | 'k' => {
+                    normalized.push(arg[..2].to_owned());
+                    normalized.push(arg[2..].to_owned());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        normalized.push(arg.clone());
+    }
+    normalized
+}
+
+fn parse_args_from_env() -> Args {
+    let all: Vec<String> = std::env::args().collect();
+    let program = all.first().map(String::as_str).unwrap_or("n2");
+    let normalized = normalize_cli_args(all.get(1..).unwrap_or(&[]));
+    let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
+    Args::from_args(&[program], &refs).unwrap_or_else(|early_exit| {
+        if early_exit.status.is_ok() {
+            print!("{}", early_exit.output);
+            std::process::exit(0);
+        } else {
+            eprint!("{}", early_exit.output);
+            std::process::exit(1);
+        }
+    })
+}
+
+fn run_impl(build_start: Instant) -> anyhow::Result<u8> {
     let mut fake_ninja_compat = Path::new(&std::env::args().next().unwrap())
         .file_name()
         .unwrap()
         == std::ffi::OsStr::new(&format!("ninja{}", std::env::consts::EXE_SUFFIX));
 
-    let args: Args = argh::from_env();
+    let args = parse_args_from_env();
 
     let mut options = work::Options {
         parallelism: match args.parallelism {
-            Some(p) => p,
+            Some(p) => p.max(1),
             None => default_parallelism()?,
         },
+        parallelism_file: args.parallelism_file.map(PathBuf::from),
+        load_average: args.load_average,
         failures_left: Some(args.keep_going).filter(|&n| n > 0),
         explain: false,
         adopt: false,
+        assume_existing: false,
+        missing_outfile_err: true,
+        preremove_outputs: false,
+        print_stats: false,
+        weights: weights::WeightSource::None,
     };
 
     if let Some(dir) = args.chdir {
@@ -190,18 +309,69 @@ fn run_impl() -> anyhow::Result<u8> {
         std::env::set_current_dir(dir).map_err(|err| anyhow!("chdir {:?}: {}", dir, err))?;
     }
 
-    if let Some(debug) = args.debug {
+    for debug in &args.debug {
         match debug.as_str() {
             "ninja_compat" => fake_ninja_compat = true,
             "explain" => options.explain = true,
+            "assumeexisting" => options.assume_existing = true,
+            "keepdepfile" | "keeprsp" => {}
+            "stats" => options.print_stats = true,
             "list" => {
                 println!("debug tools:");
-                println!("  explain  print why each target is considered out of date");
-                println!("  trace    generate json performance trace");
+                println!("  assumeexisting  trust unlogged outputs, except API validation outputs");
+                println!("  explain         print why each target is considered out of date");
+                println!("  keepdepfile     don't delete depfiles after they're read");
+                println!("  keeprsp         don't delete @response files on success");
+                println!("  stats           print build timing and task statistics");
+                println!("  trace           generate json performance trace");
                 return Ok(1);
             }
             "trace" => trace::enable_tracing(),
             _ => anyhow::bail!("unknown -d {:?}, use -d list to list", debug),
+        }
+    }
+
+    for warn in &args.warnings {
+        match warn.as_str() {
+            "list" => {
+                println!("warning flags:");
+                println!("  dupbuild={{err,warn}}        multiple build lines for one output");
+                println!("  missingdepfile={{err,warn}}  missing depfile after command succeeds");
+                println!("  missingoutfile={{err,warn}}  missing output file after command succeeds");
+                println!("  outputdir={{err,warn}}       output path is a directory");
+                println!("  phonycycle={{err,warn}}      phony target depends on itself");
+                return Ok(1);
+            }
+            "missingoutfile=err" => options.missing_outfile_err = true,
+            "missingoutfile=warn" => options.missing_outfile_err = false,
+            "dupbuild=err"
+            | "dupbuild=warn"
+            | "missingdepfile=err"
+            | "missingdepfile=warn"
+            | "outputdir=err"
+            | "outputdir=warn"
+            | "phonycycle=err"
+            | "phonycycle=warn" => {}
+            _ => anyhow::bail!("unknown -w {:?}, use -w list to list", warn),
+        }
+    }
+
+    for opt in &args.build_options {
+        if let Some(path) = opt.strip_prefix("usesweightlist=") {
+            options.weights = weights::WeightSource::File(PathBuf::from(path));
+        } else {
+            match opt.as_str() {
+                "usesninjalogasweightlist=yes" => {
+                    options.weights = weights::WeightSource::NinjaLog;
+                }
+                "usesninjalogasweightlist=no" => {
+                    options.weights = weights::WeightSource::None;
+                }
+                "preremoveoutputs=yes" => options.preremove_outputs = true,
+                "preremoveoutputs=no" => options.preremove_outputs = false,
+                "usesphonyoutputs=yes" | "usesphonyoutputs=no" => {}
+                _ => anyhow::bail!("unknown -o {:?}", opt),
+            }
         }
     }
 
@@ -251,6 +421,7 @@ fn run_impl() -> anyhow::Result<u8> {
         args.targets,
         args.verbose,
         args.frontend_file,
+        build_start,
     )? {
         None => {
             // Don't print any summary, the failing task is enough info.
@@ -277,7 +448,7 @@ fn run_impl() -> anyhow::Result<u8> {
 /// crate. The binary crate calls this function.
 pub fn run() -> anyhow::Result<u8> {
     let start = Instant::now();
-    let res = run_impl();
+    let res = run_impl(start);
     trace::write_trace_file("trace.json", start)?;
     res
 }

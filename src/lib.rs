@@ -3,6 +3,7 @@
 //! date if a hash of their metadata doesn't match the result of the last build,
 //! rather than trying to track individual file mtimes.
 
+mod admission;
 pub mod canon;
 mod concurrent_linked_list;
 mod db;
@@ -13,6 +14,7 @@ mod file_pool;
 mod graph;
 mod hash;
 pub mod load;
+mod ninja_log;
 pub mod parse;
 mod process;
 #[cfg(unix)]
@@ -28,6 +30,7 @@ mod task;
 mod terminal;
 mod tools;
 mod trace;
+mod weights;
 mod work;
 
 #[cfg(target_os = "linux")]

@@ -8,13 +8,18 @@ mod missing;
 mod phonies;
 mod regen;
 mod tools;
+mod uni_compat;
 mod validations;
 
 use anyhow::anyhow;
 
 pub fn n2_binary() -> std::path::PathBuf {
     if let Ok(n2_path) = std::env::var("N2_PATH") {
-        std::path::PathBuf::from(n2_path).canonicalize().expect("could not canonicalize")
+        std::path::PathBuf::from(n2_path)
+            .canonicalize()
+            .expect("could not canonicalize")
+    } else if let Some(bin) = option_env!("CARGO_BIN_EXE_n2") {
+        std::path::PathBuf::from(bin)
     } else {
         std::env::current_exe()
             .expect("test binary path")

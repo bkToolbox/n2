@@ -379,6 +379,10 @@ impl<'text> Parser<'text> {
                     | "rspfile"
                     | "rspfile_content"
                     | "msvc_deps_prefix"
+                    | "remote_enabled"
+                    | "remote_platform_ref"
+                    | "remote_timeout"
+                    | "sandbox_disabled"
             )
         })?;
         Ok((

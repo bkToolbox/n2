@@ -14,6 +14,9 @@ repository = "https://github.com/evmar/n2"
 rust-version = "1.75.0"
 description = "a ninja compatible build system"
 
+[features]
+built_with_soong = []
+
 [dependencies]
 anyhow = "1.0"
 argh = "0.1.10"

@@ -4,12 +4,14 @@ use log::{debug, log_enabled};
 
 use crate::trace::CompleteEvent;
 use crate::{
-    canon::canon_path, db, densemap::DenseMap, graph::*, hash, process, progress,
-    progress::Progress, signal, smallmap::SmallMap, task, trace,
+    admission, canon::canon_path, db, densemap::DenseMap, graph::*, hash, ninja_log, process,
+    progress, progress::Progress, signal, smallmap::SmallMap, task, trace, weights,
 };
-use std::collections::HashSet;
-use std::collections::VecDeque;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Build steps go through this sequence of states.
 /// See "Build states" in the design notes.
@@ -104,14 +106,35 @@ impl StateCounts {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct QueuedBuild {
+    weight: u64,
+    seq: u64,
+    id: BuildId,
+}
+
+impl Ord for QueuedBuild {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.weight
+            .cmp(&other.weight)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for QueuedBuild {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Pools gather collections of running builds.
 /// Each running build is running "in" a pool; there's a default unbounded
 /// pool for builds that don't specify one.
 /// See "Tracking build state" in the design notes.
 #[derive(Debug)]
 struct PoolState {
-    /// A queue of builds that are ready to be executed in this pool.
-    queued: VecDeque<BuildId>,
+    /// A priority queue of builds that are ready to be executed in this pool.
+    queued: BinaryHeap<QueuedBuild>,
     /// The number of builds currently running in this pool.
     running: usize,
     /// The total depth of the pool.  0 means unbounded.
@@ -121,7 +144,7 @@ struct PoolState {
 impl PoolState {
     fn new(depth: usize) -> Self {
         PoolState {
-            queued: VecDeque::new(),
+            queued: BinaryHeap::new(),
             running: 0,
             depth,
         }
@@ -146,6 +169,12 @@ struct BuildStates {
     /// Named pools of queued and running builds.
     /// Builds otherwise default to using an unnamed infinite pool.
     pools: SmallMap<String, PoolState>,
+
+    /// Optional critical-path weights used to prioritize queued builds.
+    weights: Option<DenseMap<BuildId, u64>>,
+
+    /// Monotonic counter to break weight ties in FIFO order.
+    next_seq: u64,
 }
 
 impl BuildStates {
@@ -164,7 +193,13 @@ impl BuildStates {
             total_pending: 0,
             ready: VecDeque::new(),
             pools,
+            weights: None,
+            next_seq: 0,
         }
+    }
+
+    fn set_weights(&mut self, weights: DenseMap<BuildId, u64>) {
+        self.weights = Some(weights);
     }
 
     fn get(&self, id: BuildId) -> BuildState {
@@ -330,6 +365,9 @@ impl BuildStates {
     /// May fail if the build references an unknown pool.
     pub fn enqueue(&mut self, id: BuildId, build: &Build) -> anyhow::Result<()> {
         self.set(id, build, BuildState::Queued);
+        let weight = self.weights.as_ref().map(|w| w[id]).unwrap_or(0);
+        let seq = self.next_seq;
+        self.next_seq += 1;
         let pool = self.get_pool(build).ok_or_else(|| {
             anyhow::anyhow!(
                 "{}: unknown pool {:?}",
@@ -339,20 +377,37 @@ impl BuildStates {
                 build.get_pool().as_ref().unwrap()
             )
         })?;
-        pool.queued.push_back(id);
+        pool.queued.push(QueuedBuild { weight, seq, id });
         Ok(())
     }
 
-    /// Pop a ready to run queued build.
+    pub fn has_queued_for_available_pool(&self) -> bool {
+        self.pools.iter().any(|(_, pool)| {
+            (pool.depth == 0 || pool.running < pool.depth) && !pool.queued.is_empty()
+        })
+    }
+
+    /// Pop the highest-priority ready to run queued build across all pools with capacity.
     pub fn pop_queued(&mut self) -> Option<BuildId> {
-        for (_, pool) in self.pools.iter_mut() {
+        let mut best_index: Option<usize> = None;
+        let mut best_entry: Option<QueuedBuild> = None;
+        for (idx, (_, pool)) in self.pools.iter().enumerate() {
             if pool.depth == 0 || pool.running < pool.depth {
-                if let Some(id) = pool.queued.pop_front() {
-                    return Some(id);
+                if let Some(&entry) = pool.queued.peek() {
+                    let better = match best_entry {
+                        None => true,
+                        Some(current) => entry > current,
+                    };
+                    if better {
+                        best_entry = Some(entry);
+                        best_index = Some(idx);
+                    }
                 }
             }
         }
-        None
+        let idx = best_index?;
+        let (_, pool) = self.pools.iter_mut().nth(idx)?;
+        pool.queued.pop().map(|entry| entry.id)
     }
 }
 
@@ -360,20 +415,38 @@ impl BuildStates {
 pub struct Options {
     pub failures_left: Option<usize>,
     pub parallelism: usize,
+    /// Optional path polled dynamically for runtime admission parallelism (1..=parallelism).
+    pub parallelism_file: Option<PathBuf>,
+    /// Optional 1-minute system load average ceiling (`-l`).
+    pub load_average: Option<f64>,
     /// When true, verbosely explain why targets are considered dirty.
     pub explain: bool,
     /// When true, just mark targets up to date without running anything.
     pub adopt: bool,
+    /// When true, trust existing on-disk outputs newer than inputs even when unlogged,
+    /// except API validation outputs under `/.intermediates/`.
+    pub assume_existing: bool,
+    /// When true, fail if a non-phony command succeeds without producing all outputs.
+    pub missing_outfile_err: bool,
+    /// When true, remove existing non-phony output files before running their command.
+    pub preremove_outputs: bool,
+    /// When true, print timing and task statistics at the end of the build.
+    pub print_stats: bool,
+    /// Optional source of critical-path scheduling weights.
+    pub weights: weights::WeightSource,
 }
 
 pub struct Work<'a> {
     graph: Graph,
     db: db::Writer,
+    ninja_log_path: PathBuf,
+    ninja_log: Option<ninja_log::NinjaLogWriter>,
     pub progress: &'a mut dyn Progress,
     options: Options,
     file_state: FileState,
     last_hashes: Hashes,
     build_states: BuildStates,
+    weights_initialized: bool,
 }
 
 impl<'a> Work<'a> {
@@ -384,17 +457,33 @@ impl<'a> Work<'a> {
         options: &Options,
         progress: &'a mut dyn Progress,
         pools: SmallMap<String, usize>,
+        builddir: Option<PathBuf>,
+        build_start: Instant,
     ) -> Self {
         let file_state = FileState::new(&graph);
         let build_count = graph.builds.next_id();
+        let ninja_log_path = match builddir {
+            Some(dir) => dir.join(".ninja_log"),
+            None => PathBuf::from(".ninja_log"),
+        };
+        let ninja_log = match ninja_log::NinjaLogWriter::open(ninja_log_path.clone(), build_start) {
+            Ok(writer) => Some(writer),
+            Err(err) => {
+                debug!("unable to open {}: {}", ninja_log_path.display(), err);
+                None
+            }
+        };
         Work {
             graph,
             db,
+            ninja_log_path,
+            ninja_log,
             progress,
             options: options.clone(),
             file_state,
             last_hashes,
             build_states: BuildStates::new(build_count, pools),
+            weights_initialized: false,
         }
     }
 
@@ -505,7 +594,12 @@ impl<'a> Work<'a> {
 
     /// Given a task that just finished, record any discovered deps and hash.
     /// Postcondition: all outputs have been stat()ed.
-    fn record_finished(&mut self, id: BuildId, result: task::TaskResult) -> anyhow::Result<()> {
+    fn record_finished(
+        &mut self,
+        id: BuildId,
+        result: task::TaskResult,
+        span: Option<(Instant, Instant)>,
+    ) -> anyhow::Result<()> {
         // Clean up the deps discovered from the task.
         let mut deps: Vec<Arc<File>> = Vec::new();
         if let Some(names) = result.discovered_deps {
@@ -560,6 +654,7 @@ impl<'a> Work<'a> {
             );
         }
 
+        let mut missing_output = false;
         if self.graph.builds[id].get_cmdline().is_none() {
             // This is a phony build. Instead of statting outputs (because they
             // probably don't exist), copy the newest input mtime onto the
@@ -574,17 +669,44 @@ impl<'a> Work<'a> {
             // Also error out if any output files were not created by the command.
             let missing_output_file = self.stat_all_outputs(id)?;
             if let Some(missing) = missing_output_file {
-                anyhow::bail!(
-                    "{}: output file missing after successful execution: {}",
-                    self.graph.builds[id].location,
-                    missing.name
-                );
+                if self.options.missing_outfile_err {
+                    anyhow::bail!(
+                        "{}: output file missing after successful execution: {}",
+                        self.graph.builds[id].location,
+                        missing.name
+                    );
+                }
+                missing_output = true;
+                self.progress.log(&format!(
+                    "n2: warning: {}: output file missing after successful execution: {}",
+                    self.graph.builds[id].location, missing.name
+                ));
             }
         }
 
-        let build = &self.graph.builds[id];
-        let hash = hash::hash_build(&self.file_state, build)?;
-        self.db.write_build(&self.graph, id, hash)?;
+        if !missing_output {
+            let build = &self.graph.builds[id];
+            let hash = hash::hash_build(&self.file_state, build)?;
+            self.db.write_build(&self.graph, id, hash)?;
+            if build.get_cmdline().is_some() {
+                if let Some(span) = span {
+                    let outs: Vec<&str> = build.outs().iter().map(|f| f.name.as_str()).collect();
+                    let mtimes: Vec<Option<std::time::SystemTime>> = build
+                        .outs()
+                        .iter()
+                        .map(|f| match self.file_state.get(f.as_ref()) {
+                            Some(MTime::Stamp(t)) => Some(t),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(log_writer) = self.ninja_log.as_mut() {
+                        if let Err(err) = log_writer.record_outputs(&outs, span, &mtimes, hash) {
+                            debug!("failed to write .ninja_log: {}", err);
+                        }
+                    }
+                }
+            }
+        }
 
         Ok(())
     }
@@ -659,6 +781,43 @@ impl<'a> Work<'a> {
         Ok(None)
     }
 
+    /// Returns true if an unlogged or hash-mismatched build can safely reuse its
+    /// existing on-disk outputs under `-d assumeexisting`.
+    fn can_assume_existing(&self, build: &Build) -> bool {
+        if !self.options.assume_existing
+            || build.get_cmdline().is_none()
+            || build.phony_output
+            || build.outs().is_empty()
+        {
+            return false;
+        }
+        let mut oldest_out: Option<std::time::SystemTime> = None;
+        for out in build.outs() {
+            if is_api_validation_output(&out.name) {
+                return false;
+            }
+            match self.file_state.get(out.as_ref()) {
+                Some(MTime::Stamp(t)) => {
+                    oldest_out = Some(match oldest_out {
+                        Some(prev) => prev.min(t),
+                        None => t,
+                    });
+                }
+                _ => return false,
+            }
+        }
+        let Some(oldest_out) = oldest_out else {
+            return false;
+        };
+        for input in build.dirtying_ins().iter().chain(build.discovered_ins().iter()) {
+            match self.file_state.get(input.as_ref()) {
+                Some(MTime::Stamp(t)) if t <= oldest_out => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Check a ready build for whether it needs to run, returning true if so.
     /// Prereq: any dependent input is already generated.
     fn check_build_dirty(&mut self, id: BuildId) -> anyhow::Result<bool> {
@@ -678,34 +837,64 @@ impl<'a> Work<'a> {
         // If we get here, all the relevant files are present and stat()ed,
         // so compare the hash against the last hash.
 
-        // TODO: skip this whole function if no previous hash is present.
-        // More complex than just moving this block up, because we currently
-        // assume that we've always checked inputs after we've run a build.
-        let prev_hash = match self.last_hashes.get(id) {
-            None => {
+        let hash = hash::hash_build(&self.file_state, build)?;
+        match self.last_hashes.get(id) {
+            Some(prev_hash) if prev_hash == hash => return Ok(false),
+            prev => {
+                if self.can_assume_existing(build) {
+                    if self.options.explain {
+                        self.progress.log(&format!(
+                            "explain: {}: assuming existing outputs up to date",
+                            build.location
+                        ));
+                    }
+                    self.db.write_build(&self.graph, id, hash)?;
+                    return Ok(false);
+                }
                 if self.options.explain {
-                    self.progress.log(&format!(
-                        "explain: {}: no previous state known",
-                        build.location
-                    ));
+                    if prev.is_none() {
+                        self.progress.log(&format!(
+                            "explain: {}: no previous state known",
+                            build.location
+                        ));
+                    } else {
+                        self.progress
+                            .log(&format!("explain: {}: manifest changed", build.location));
+                        self.progress
+                            .log(&hash::explain_hash_build(&self.file_state, build)?);
+                    }
                 }
                 return Ok(true);
             }
-            Some(prev_hash) => prev_hash,
-        };
-
-        let hash = hash::hash_build(&self.file_state, build)?;
-        if prev_hash != hash {
-            if self.options.explain {
-                self.progress
-                    .log(&format!("explain: {}: manifest changed", build.location));
-                self.progress
-                    .log(&hash::explain_hash_build(&self.file_state, build)?);
-            }
-            return Ok(true);
         }
+    }
 
-        Ok(false)
+    fn preremove_outputs(&self, ids: &[Arc<File>]) {
+        for out in ids {
+            if let Err(err) = std::fs::remove_file(out.path()) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    debug!("preremove {}: {}", out.name, err);
+                }
+            }
+        }
+    }
+
+    fn initialize_weights(&mut self) {
+        if self.weights_initialized {
+            return;
+        }
+        self.weights_initialized = true;
+        if self.options.weights == weights::WeightSource::None {
+            return;
+        }
+        let raw_weights = weights::load_weights(&self.options.weights, &self.ninja_log_path);
+        if raw_weights.is_empty() {
+            return;
+        }
+        let critical = weights::compute_critical_weights(&self.graph, &raw_weights, |id| {
+            self.build_states.get(id) != BuildState::Unknown
+        });
+        self.build_states.set_weights(critical);
     }
 
     /// Create the parent directories of a given list of fileids.
@@ -731,45 +920,27 @@ impl<'a> Work<'a> {
         #[cfg(unix)]
         signal::register_sigint();
         debug!("started work::run");
+        self.initialize_weights();
         let mut tasks_done = 0;
         let mut tasks_failed = 0;
-        let mut runner = task::Runner::new(self.options.parallelism);
+        let mut admission = admission::AdmissionController::new(
+            self.options.parallelism,
+            self.options.parallelism_file.clone(),
+            self.options.load_average,
+        );
+        let mut runner = task::Runner::new();
         while self.build_states.unfinished() {
             // Approach:
-            // - First make sure we're running as many queued tasks as the runner
-            //   allows.
+            // - First make sure we're running as many queued tasks as the
+            //   admission controller allows.
             // - Next make sure we've finished or enqueued any tasks that are
             //   ready.
             // - If either one of those made progress, loop, to ensure the other
             //   one gets to work from the result.
-            // - If neither made progress, wait for a task to complete and
-            //   loop.
+            // - If neither made progress, wait for a task to complete (or a
+            //   short timeout when dynamically throttled) and loop.
 
             let mut made_progress = false;
-            while runner.can_start_more() {
-                let id = match self.build_states.pop_queued() {
-                    Some(id) => id,
-                    None => break,
-                };
-                let build = &self.graph.builds[id];
-                if build.get_cmdline().is_none() {
-                    // This is a phony, don't run it, just go straight to the
-                    // finished state.
-                    self.record_finished(id, task::TaskResult {
-                        termination: process::Termination::Success,
-                        output: vec![],
-                        discovered_deps: None,
-                    })?;
-                    self.ready_dependents(id);
-                } else {
-                    self.build_states.set(id, build, BuildState::Running);
-                    self.create_parent_dirs(build.outs())?;
-                    runner.start(id, build)?;
-                    self.progress.task_started(id, build);
-                }
-                made_progress = true;
-            }
-
             while let Some(id) = self.build_states.pop_ready() {
                 if !self.check_build_dirty(id)? {
                     // Not dirty; go directly to the Done state.
@@ -783,10 +954,42 @@ impl<'a> Work<'a> {
                             output: vec![],
                             discovered_deps: None,
                         },
+                        None,
                     )?;
                     self.ready_dependents(id);
                 } else {
                     self.build_states.enqueue(id, &self.graph.builds[id])?;
+                }
+                made_progress = true;
+            }
+
+            while admission.can_start_more(runner.running) {
+                let id = match self.build_states.pop_queued() {
+                    Some(id) => id,
+                    None => break,
+                };
+                let build = &self.graph.builds[id];
+                if build.get_cmdline().is_none() {
+                    // This is a phony, don't run it, just go straight to the
+                    // finished state.
+                    self.record_finished(
+                        id,
+                        task::TaskResult {
+                            termination: process::Termination::Success,
+                            output: vec![],
+                            discovered_deps: None,
+                        },
+                        None,
+                    )?;
+                    self.ready_dependents(id);
+                } else {
+                    self.build_states.set(id, build, BuildState::Running);
+                    self.create_parent_dirs(build.outs())?;
+                    if self.options.preremove_outputs && !build.phony_output {
+                        self.preremove_outputs(build.outs());
+                    }
+                    runner.start(id, build)?;
+                    self.progress.task_started(id, build);
                 }
                 made_progress = true;
             }
@@ -811,14 +1014,29 @@ impl<'a> Work<'a> {
             }
 
             debug!("waiting for task to finish...");
-            let task = runner.wait(|id, line| {
+            let poll_timeout = if admission.has_dynamic_limit()
+                && self.build_states.has_queued_for_available_pool()
+            {
+                Some(Duration::from_millis(100))
+            } else {
+                None
+            };
+            let Some(task) = runner.wait_timeout(poll_timeout, |id, line| {
                 self.progress.task_output(id, line);
-            });
+            }) else {
+                // Re-check dynamic admission limits before blocking again.
+                continue;
+            };
             debug!("got a finished task");
             let build = &self.graph.builds[task.buildid];
             if trace::is_enabled() {
                 let desc = progress::build_message(build);
-                trace::trace(trace::TraceEvent::Complete(CompleteEvent::new_owned(desc, task.tid + 1, task.span.0, task.span.1)));
+                trace::trace(trace::TraceEvent::Complete(CompleteEvent::new_owned(
+                    desc,
+                    task.tid + 1,
+                    task.span.0,
+                    task.span.1,
+                )));
             }
 
             self.progress
@@ -843,7 +1061,7 @@ impl<'a> Work<'a> {
                 }
                 process::Termination::Success => {
                     tasks_done += 1;
-                    self.record_finished(task.buildid, task.result)?;
+                    self.record_finished(task.buildid, task.result, Some(task.span))?;
                     self.ready_dependents(task.buildid);
                 }
             };
@@ -858,4 +1076,21 @@ impl<'a> Work<'a> {
         let success = tasks_failed == 0 && !signal::was_interrupted();
         Ok(success.then_some(tasks_done))
     }
+}
+
+/// Returns true for Android API validation outputs that must never be trusted
+/// without a recorded build hash, even under `-d assumeexisting`.
+pub(crate) fn is_api_validation_output(output: &str) -> bool {
+    let normalized = output.replace('\\', "/");
+    if !normalized.contains("/.intermediates/") {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "_api.txt",
+        "_removed.txt",
+        "check_current_api.timestamp",
+        "check_last_released_api.timestamp",
+        "api_lint.timestamp",
+    ];
+    MARKERS.iter().any(|marker| normalized.contains(marker))
 }

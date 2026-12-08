@@ -6,7 +6,7 @@ use crate::graph;
 use crate::{
     densemap, densemap::DenseMap, graph::BuildId, graph::Graph, graph::Hashes, hash::BuildHash,
 };
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::collections::HashMap;
 use std::convert::TryInto;
 use std::fmt::Display;
@@ -380,10 +380,19 @@ fn read_signature(data: &[u8]) -> Result<(), ReadError> {
 }
 
 /// Reads an on-disk database, loading its state into the provided Graph/Hashes.
-fn read(path: &Path, graph: &mut Graph, hashes: &mut Hashes) -> Result<IdMap, ReadError> {
+/// If the final chunk contains a truncated trailing record (e.g. after SIGKILL),
+/// returns the byte offset of the last complete record so the caller can truncate.
+fn read(
+    path: &Path,
+    graph: &mut Graph,
+    hashes: &mut Hashes,
+) -> Result<(IdMap, Option<u64>), ReadError> {
     let file_pool = FilePool::new();
     let data = file_pool.read_file(path)?;
 
+    if data.is_empty() {
+        return Err(ReadError::InvalidVersion);
+    }
     read_signature(data)?;
 
     // First, collect all the records from the file. We'll do this in parallel,
@@ -391,17 +400,31 @@ fn read(path: &Path, graph: &mut Graph, hashes: &mut Hashes) -> Result<IdMap, Re
     // hardcoded, and the writing code needs to take care to pad to the chunk
     // size so that this split is valid.
     let num_file_records = AtomicUsize::new(0);
-    let records = data[DB_HEADER_SIZE..]
-        .chunks(DB_CHUNK_SIZE)
-        .collect::<Vec<_>>()
+    let chunks: Vec<&[u8]> = data[DB_HEADER_SIZE..].chunks(DB_CHUNK_SIZE).collect();
+    let last_chunk_idx = chunks.len().saturating_sub(1);
+    let truncated_valid_len = AtomicUsize::new(usize::MAX);
+    let records = chunks
         .par_iter()
-        .flat_map(|chunk: &&[u8]| -> Vec<Result<Record, std::io::Error>> {
+        .enumerate()
+        .flat_map(|(chunk_idx, chunk): (usize, &&[u8])| -> Vec<Result<Record, std::io::Error>> {
             let mut chunk = *chunk;
+            let chunk_start_len = chunk.len();
+            let is_last = chunk_idx == last_chunk_idx;
             let mut result = Vec::new();
             loop {
+                let before_record = chunk.len();
                 let mut len = match chunk.read_u16() {
                     Ok(r) => r,
-                    Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        if is_last && before_record > 0 {
+                            let valid = DB_HEADER_SIZE
+                                + chunk_idx * DB_CHUNK_SIZE
+                                + (chunk_start_len - before_record);
+                            truncated_valid_len
+                                .store(valid, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        break;
+                    }
                     Err(err) => {
                         result.push(Err(err));
                         break;
@@ -412,12 +435,41 @@ fn read(path: &Path, graph: &mut Graph, hashes: &mut Hashes) -> Result<IdMap, Re
                     // do nothing, this is the padding at the end of the chunk
                     break;
                 } else if len & mask == 0 {
-                    num_file_records.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    result
-                        .push(read_path(&mut chunk, len as usize, graph).map(|x| Record::File(x)));
+                    match read_path(&mut chunk, len as usize, graph) {
+                        Ok(f) => {
+                            num_file_records.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            result.push(Ok(Record::File(f)));
+                        }
+                        Err(err) if is_last && err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            let valid = DB_HEADER_SIZE
+                                + chunk_idx * DB_CHUNK_SIZE
+                                + (chunk_start_len - before_record);
+                            truncated_valid_len
+                                .store(valid, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                        Err(err) => {
+                            result.push(Err(err));
+                            break;
+                        }
+                    }
                 } else {
                     len &= !mask;
-                    result.push(read_build(&mut chunk, len as usize));
+                    match read_build(&mut chunk, len as usize) {
+                        Ok(rec) => result.push(Ok(rec)),
+                        Err(err) if is_last && err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            let valid = DB_HEADER_SIZE
+                                + chunk_idx * DB_CHUNK_SIZE
+                                + (chunk_start_len - before_record);
+                            truncated_valid_len
+                                .store(valid, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                        Err(err) => {
+                            result.push(Err(err));
+                            break;
+                        }
+                    }
                 }
             }
             result
@@ -449,8 +501,13 @@ fn read(path: &Path, graph: &mut Graph, hashes: &mut Hashes) -> Result<IdMap, Re
                 hash,
             } => {
                 let mut unique_bid = None;
+                let mut valid_ids = true;
                 for out in outs {
-                    match *ids.fileids[out].input.lock().unwrap() {
+                    let Some(file) = ids.fileids.lookup(out) else {
+                        valid_ids = false;
+                        break;
+                    };
+                    match *file.input.lock().unwrap() {
                         Some(bid) => match unique_bid {
                             None => unique_bid = Some(bid),
                             Some(x) if x == bid => {
@@ -468,11 +525,24 @@ fn read(path: &Path, graph: &mut Graph, hashes: &mut Hashes) -> Result<IdMap, Re
                         }
                     }
                 }
+                if !valid_ids {
+                    continue;
+                }
                 if let Some(id) = unique_bid {
-                    let deps = discovered_deps
-                        .into_iter()
-                        .map(|d| ids.fileids[d].clone())
-                        .collect();
+                    let mut deps = Vec::with_capacity(discovered_deps.len());
+                    let mut deps_ok = true;
+                    for d in discovered_deps {
+                        match ids.fileids.lookup(d) {
+                            Some(file) => deps.push(file.clone()),
+                            None => {
+                                deps_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !deps_ok {
+                        continue;
+                    }
                     // Common case: only one associated build.
                     graph.builds[id].set_discovered_ins(deps);
                     hashes.set(id, hash);
@@ -481,13 +551,19 @@ fn read(path: &Path, graph: &mut Graph, hashes: &mut Hashes) -> Result<IdMap, Re
         }
     }
 
-    Ok(ids)
+    let valid_len = truncated_valid_len.load(std::sync::atomic::Ordering::Relaxed);
+    let truncate_to = (valid_len != usize::MAX).then_some(valid_len as u64);
+    Ok((ids, truncate_to))
 }
 
 /// Opens or creates an on-disk database, loading its state into the provided Graph.
 pub fn open(path: &Path, graph: &mut Graph, hashes: &mut Hashes) -> anyhow::Result<Writer> {
     match read(path, graph, hashes) {
-        Ok(ids) => {
+        Ok((ids, truncate_to)) => {
+            if let Some(valid_len) = truncate_to {
+                let f = std::fs::OpenOptions::new().write(true).open(path)?;
+                f.set_len(valid_len)?;
+            }
             let f = std::fs::OpenOptions::new().append(true).open(path)?;
             let w = Writer::from_opened(ids, f)?;
             assert!(w.offset > 0);

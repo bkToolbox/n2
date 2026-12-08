@@ -425,6 +425,8 @@ pub struct State {
     pub default: Vec<Arc<graph::File>>,
     /// The pools defined in the ninja file
     pub pools: SmallMap<String, usize>,
+    /// The builddir variable from the top-level ninja scope, if set
+    pub builddir: Option<PathBuf>,
 }
 
 /// Load build.ninja/.n2_db and return the loaded build graph and state.
@@ -504,6 +506,7 @@ pub fn read(build_filename: &str) -> anyhow::Result<State> {
                 hashes,
                 default: defaults,
                 pools,
+                builddir: builddir.map(PathBuf::from),
             })
         })
     })

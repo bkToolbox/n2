@@ -65,6 +65,13 @@ impl<K: Index, V> DenseMap<K, V> {
     pub fn values(&self) -> impl Iterator<Item = &V> + '_ {
         self.vec.iter()
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (K, &V)> + '_ {
+        self.vec
+            .iter()
+            .enumerate()
+            .map(|(idx, val)| (K::from(idx), val))
+    }
 }
 
 impl<K: Index, V: Clone> DenseMap<K, V> {

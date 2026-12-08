@@ -18,7 +18,7 @@ use anyhow::{anyhow, bail};
 use log::debug;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct FinishedTask {
     /// A (faked) "thread id", used to put different finished builds in different
@@ -184,25 +184,19 @@ pub struct Runner {
     rx: mpsc::Receiver<Message>,
     pub running: usize,
     tids: ThreadIds,
-    parallelism: usize,
     join_handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Runner {
-    pub fn new(parallelism: usize) -> Self {
+    pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         Runner {
             tx,
             rx,
             running: 0,
             tids: ThreadIds::default(),
-            parallelism,
             join_handles: Vec::new(),
         }
-    }
-
-    pub fn can_start_more(&self) -> bool {
-        self.running < self.parallelism
     }
 
     pub fn is_running(&self) -> bool {
@@ -269,19 +263,45 @@ impl Runner {
         Ok(())
     }
 
-    /// Wait for a build to complete.  May block for a long time.
-    pub fn wait(&mut self, mut output: impl FnMut(BuildId, Vec<u8>)) -> FinishedTask {
+    /// Wait for a build to complete, or return `None` if `timeout` elapses first.
+    /// Returning periodically allows the scheduler to re-check dynamic admission
+    /// limits (such as `--parallelism-file` or `-l`) while tasks are still running.
+    pub fn wait_timeout(
+        &mut self,
+        timeout: Option<Duration>,
+        mut output: impl FnMut(BuildId, Vec<u8>),
+    ) -> Option<FinishedTask> {
+        let deadline = timeout.map(|d| Instant::now() + d);
         loop {
-            match self.rx.recv().unwrap() {
+            let msg = match deadline {
+                None => self.rx.recv().unwrap(),
+                Some(end) => {
+                    let remaining = end.saturating_duration_since(Instant::now());
+                    match self.rx.recv_timeout(remaining) {
+                        Ok(msg) => msg,
+                        Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            panic!("task runner channel disconnected while waiting")
+                        }
+                    }
+                }
+            };
+            match msg {
                 Message::Output((bid, line)) => output(bid, line),
                 Message::Done(task) => {
                     debug!("received Message::Done for bid {:?}", task.buildid);
                     self.tids.release(task.tid);
                     self.running -= 1;
-                    return task;
+                    return Some(task);
                 }
             }
         }
+    }
+
+    /// Wait for a build to complete.  May block for a long time.
+    #[allow(dead_code)]
+    pub fn wait(&mut self, output: impl FnMut(BuildId, Vec<u8>)) -> FinishedTask {
+        self.wait_timeout(None, output).unwrap()
     }
 }
 
